@@ -99,6 +99,21 @@ class PredictionResult(BaseModel):
     model_name: str
 
 
+class FeatureContribution(BaseModel):
+    feature: str
+    contribution: float = Field(description="How much this input moved the fraud probability for THIS claim "
+                                            "(+0.05 = pushed it up by 5 percentage points, negative = pushed it down).")
+
+
+class ExplanationResult(BaseModel):
+    start_probability: float = Field(description="Where the model starts before it looks at any input.")
+    fraud_probability: float = Field(description="Final fraud probability. start_probability + sum of all "
+                                                 "contributions = fraud_probability.")
+    contributions: list[FeatureContribution] = Field(description="One entry per model input, biggest effect first.")
+    global_importance: dict[str, float] = Field(description="How much the model relies on each input overall "
+                                                            "(same for every claim; sums to 1).")
+
+
 class BatchRequest(BaseModel):
     claims: list[ClaimInput] = Field(min_length=1, max_length=MAX_BATCH_SIZE)
 
@@ -134,7 +149,7 @@ async def lifespan(app: FastAPI):
                 raise KeyError(f"model.pkl is missing '{key}'. Run `python train.py` again.")
         # Single-row requests are fastest (and safest under concurrency) with one thread per request.
         bundle["pipeline"].named_steps["classifier"].n_jobs = 1
-        for unused in ("test_claim_ids", "feature_importance", "confusion_matrix"):
+        for unused in ("test_claim_ids", "confusion_matrix"):   # "feature_importance" is kept: /explain returns it
             bundle.pop(unused, None)   # not needed by the API; saves a little memory
         app.state.bundle = bundle
 
@@ -260,6 +275,69 @@ def run_model(frame: pd.DataFrame, bundle: dict) -> list[PredictionResult]:
     ]
 
 
+def explain_claim(frame: pd.DataFrame, bundle: dict) -> ExplanationResult:
+    """Break ONE prediction into "how much did each input move the fraud probability".
+
+    A Random Forest predicts by letting every tree walk from its root to a leaf, answering one question
+    per step ("is policy_age_days <= 310?"). The fraud share of the claims in each node is known, so every
+    step up or down along that walk can be credited to the input that was asked about. Adding up those
+    credits over all trees gives, per input:   start probability + sum(contributions) = final probability.
+    Nothing is re-trained or approximated by a second model - this is exactly what the loaded model did."""
+    pipeline = bundle["pipeline"]
+    preprocessing = pipeline.named_steps["preprocessing"]
+    forest = pipeline.named_steps["classifier"]
+    fraud_column = list(forest.classes_).index(1)
+
+    # The preprocessor turns 22 inputs into ~67 columns (one-hot encoding splits e.g. "state" into one column
+    # per state). Remember which original input each column came from, so we can add them back together.
+    owner_of_column: list[str] = []
+    for name, transformer, columns in preprocessing.transformers_:
+        if name == "remainder":
+            continue
+        if name == "cat":
+            for column, categories in zip(columns, transformer.named_steps["encoder"].categories_):
+                owner_of_column += [column] * len(categories)
+        else:
+            owner_of_column += list(columns)
+
+    transformed = preprocessing.transform(frame.iloc[[0]])
+    if transformed.shape[1] != len(owner_of_column):
+        raise RuntimeError("Could not match the model's columns to the input fields.")
+
+    # Every tree's walk for this claim (node numbers are in root -> leaf order).
+    walked, tree_offsets = forest.decision_path(transformed)
+    nodes_all = walked.indices
+    boundaries = np.searchsorted(nodes_all, tree_offsets)
+
+    start_probability = 0.0
+    credit = np.zeros(len(owner_of_column))
+    for i, estimator in enumerate(forest.estimators_):
+        tree = estimator.tree_
+        path = nodes_all[boundaries[i]:boundaries[i + 1]] - tree_offsets[i]
+        counts = tree.value[path, 0, :]
+        fraud_share = counts[:, fraud_column] / counts.sum(axis=1)          # fraud share at each node on the walk
+        start_probability += fraud_share[0]                                 # root = before any question is asked
+        np.add.at(credit, tree.feature[path[:-1]], np.diff(fraud_share))    # each step credited to the asked column
+    n_trees = len(forest.estimators_)
+    start_probability /= n_trees
+    credit /= n_trees
+
+    per_input: dict[str, float] = {}
+    for column, value in zip(owner_of_column, credit):
+        per_input[column] = per_input.get(column, 0.0) + float(value)
+    # Inputs the model never asked about for this claim simply have 0.
+    contributions = [FeatureContribution(feature=f, contribution=round(per_input.get(f, 0.0), 6))
+                     for f in bundle["feature_order"]]
+    contributions.sort(key=lambda item: abs(item.contribution), reverse=True)
+
+    return ExplanationResult(
+        start_probability=round(float(start_probability), 6),
+        fraud_probability=round(float(start_probability + credit.sum()), 6),
+        contributions=contributions,
+        global_importance={k: round(float(v), 6) for k, v in (bundle.get("feature_importance") or {}).items()},
+    )
+
+
 # --------------------------------------------------------------------------------------
 # Endpoints
 # --------------------------------------------------------------------------------------
@@ -318,6 +396,20 @@ def predict(claim: ClaimInput, request: Request):
     except Exception as error:
         logger.exception("Prediction failed")
         raise HTTPException(status_code=500, detail=f"Prediction failed: {type(error).__name__}: {error}")
+
+
+@app.post("/explain", response_model=ExplanationResult, tags=["Prediction"], dependencies=[Depends(require_api_key)])
+def explain(claim: ClaimInput, request: Request):
+    """Explain one prediction: how much each input pushed the fraud probability up or down."""
+    bundle = get_bundle(request)
+    problems = validate_claim(claim, bundle)
+    if problems:
+        raise HTTPException(status_code=422, detail=problems)
+    try:
+        return explain_claim(build_dataframe([claim], bundle), bundle)
+    except Exception as error:
+        logger.exception("Explanation failed")
+        raise HTTPException(status_code=500, detail=f"Explanation failed: {type(error).__name__}: {error}")
 
 
 @app.post("/predict/batch", response_model=BatchResult, tags=["Prediction"], dependencies=[Depends(require_api_key)])
