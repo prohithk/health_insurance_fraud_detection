@@ -326,6 +326,106 @@ def build_payload():
     }
 
 
+# --------------------------------------------------------------------------------------
+# "How was this predicted?" - helpers for the bar charts
+# --------------------------------------------------------------------------------------
+TOWARD_FRAUD = "#d62728"     # red   = this input pushed the fraud probability UP
+TOWARD_GENUINE = "#1f77b4"   # blue  = this input pushed the fraud probability DOWN
+NEUTRAL = "#9aa0a6"
+
+FEATURE_LABELS = {
+    "state": "State", "gender": "Gender", "patient_age": "Patient age", "insurance_type": "Insurance type",
+    "policy_age_days": "Policy age (days)", "sum_insured": "Sum insured", "previous_claims": "Previous claims",
+    "hospital_type": "Hospital type", "admission_type": "Admission type", "treatment_type": "Treatment type",
+    "diagnosis_code": "Diagnosis code", "length_of_stay": "Length of stay (days)", "room_type": "Room type",
+    "doctor_experience_years": "Doctor experience (years)", "total_bill_amount": "Total bill amount",
+    "claimed_amount": "Claimed amount", "previous_rejections": "Previous rejections",
+    "claims_last_12_months": "Claims in last 12 months", "claim_to_coverage_ratio": "Claim-to-coverage ratio",
+    "payment_method": "Payment method", "claim_year": "Claim year", "claim_month": "Claim month",
+}
+
+
+def get_explanation(payload):
+    """Ask the backend how much each input moved the prediction. Returns None if that is not possible
+    (for example when the backend has not been updated with the /explain endpoint yet)."""
+    try:
+        response = requests.post(f"{API_URL}/explain", json=payload, headers=auth_headers(), timeout=60)
+    except requests.RequestException:
+        return None
+    return response.json() if response.status_code == 200 else None
+
+
+def shown_value(column, payload):
+    """The value the user entered for an input, as short text for the chart label."""
+    if column == "claim_year":
+        return payload["claim_date"][:4]
+    if column == "claim_month":
+        return date.fromisoformat(payload["claim_date"]).strftime("%b")
+    if column == "claim_to_coverage_ratio":
+        return f"{payload['claimed_amount'] / payload['sum_insured']:.2f}"
+    value = payload.get(column)
+    if value is None:
+        return "Unknown"
+    if column in ("sum_insured", "total_bill_amount", "claimed_amount"):
+        return f"₹{value:,.0f}"
+    return str(value)
+
+
+def contribution_chart(explanation, payload):
+    """Bar chart for THIS claim: one bar per input, red = pushes toward fraud, blue = pushes toward genuine."""
+    items = explanation["contributions"]                      # already sorted: biggest effect first
+    points = [item["contribution"] * 100 for item in items]   # percentage points
+    labels = [f"{FEATURE_LABELS.get(item['feature'], item['feature'])}: {shown_value(item['feature'], payload)}"
+              for item in items]
+    colors = [TOWARD_FRAUD if p > 0 else TOWARD_GENUINE if p < 0 else NEUTRAL for p in points]
+    biggest = max(abs(p) for p in points) or 1.0
+
+    fig = go.Figure(go.Bar(
+        x=points, y=labels, orientation="h", marker_color=colors,
+        text=["0.0" if abs(p) < 0.05 else f"{p:+.1f}" for p in points],
+        textposition="outside", cliponaxis=False,
+        hovertemplate="%{y}<br>%{x:+.2f} percentage points<extra></extra>",
+    ))
+    fig.update_yaxes(autorange="reversed", automargin=True)   # biggest effect at the top
+    fig.update_xaxes(range=[-biggest * 1.3 - 0.5, biggest * 1.3 + 0.5], zeroline=True, zerolinewidth=2,
+                     title_text="◀ lowers fraud probability  |  raises fraud probability ▶  (percentage points)")
+    fig.update_layout(height=max(340, 28 * len(items) + 100), bargap=0.45, showlegend=False,
+                      margin=dict(l=10, r=30, t=10, b=60))
+    return fig
+
+
+def importance_chart(explanation):
+    """Bar chart for the MODEL as a whole: which inputs it relies on most across all claims."""
+    ranked = sorted(explanation["global_importance"].items(), key=lambda kv: kv[1], reverse=True)
+    fig = go.Figure(go.Bar(
+        x=[value * 100 for _, value in ranked],
+        y=[FEATURE_LABELS.get(name, name) for name, _ in ranked],
+        orientation="h", marker_color="#5b6b82",
+        text=[f"{value:.1%}" for _, value in ranked], textposition="outside", cliponaxis=False,
+        hovertemplate="%{y}<br>%{x:.1f}% of the model's decisions<extra></extra>",
+    ))
+    fig.update_yaxes(autorange="reversed", automargin=True)
+    fig.update_xaxes(range=[0, ranked[0][1] * 100 * 1.25], title_text="Importance (%)")
+    fig.update_layout(height=max(340, 28 * len(ranked) + 100), bargap=0.45, showlegend=False,
+                      margin=dict(l=10, r=30, t=10, b=60))
+    return fig
+
+
+def reasons_text(explanation, payload):
+    """One plain sentence each for the biggest inputs pushing toward fraud / toward genuine."""
+    def describe(items):
+        return ", ".join(f"**{FEATURE_LABELS.get(i['feature'], i['feature'])}** ({shown_value(i['feature'], payload)})"
+                         for i in items[:3])
+    up = [i for i in explanation["contributions"] if i["contribution"] > 0.0005]
+    down = [i for i in explanation["contributions"] if i["contribution"] < -0.0005]
+    lines = []
+    if up:
+        lines.append(f"🔺 Biggest reasons it looks **more** suspicious: {describe(up)}")
+    if down:
+        lines.append(f"🔻 Biggest reasons it looks **less** suspicious: {describe(down)}")
+    return "\n\n".join(lines)
+
+
 if predict_clicked:
     payload = build_payload()
     with st.spinner("Asking the model..."):
@@ -375,6 +475,38 @@ if predict_clicked:
         ))
         gauge.update_layout(height=280, margin=dict(l=20, r=20, t=60, b=10))
         st.plotly_chart(gauge)
+
+    # ---------------- How was this predicted? (bar charts) ----------------
+    st.divider()
+    st.subheader("How was this predicted?")
+    with st.spinner("Working out which inputs mattered..."):
+        explanation = get_explanation(payload)
+
+    if explanation is None:
+        st.info("The explanation is not available right now. If this keeps happening, check that the backend "
+                "on Render has been updated with the `/explain` endpoint.")
+    else:
+        tab_claim, tab_overall = st.tabs(["This claim", "Overall (all claims)"])
+
+        with tab_claim:
+            st.markdown(
+                f"The model starts at **{explanation['start_probability']:.0%}** fraud probability, before it looks "
+                f"at any input. Each bar below shows how far **one of your inputs** moved that number for this "
+                f"claim: **red bars push it up** (toward FRAUD), **blue bars push it down** (toward GENUINE). "
+                f"Start + all bars = the final **{explanation['fraud_probability']:.1%}**."
+            )
+            summary = reasons_text(explanation, payload)
+            if summary:
+                st.markdown(summary)
+            st.plotly_chart(contribution_chart(explanation, payload))
+            st.caption("Longer bar = that input mattered more for this claim. A bar shows what the model learned "
+                       "from past claims, not proof of fraud or of innocence. Unknown values are filled in by the "
+                       "model with a typical value.")
+
+        with tab_overall:
+            st.markdown("Which inputs the model relies on **most, across all claims** (this does not depend on "
+                        "the claim you entered).")
+            st.plotly_chart(importance_chart(explanation))
 
     with st.expander("Show the request sent to the API and its answer"):
         st.caption("Request body (POST /predict)")
